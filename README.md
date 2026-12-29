@@ -18,8 +18,9 @@ Other RK3399 boards may work, but only this cabinet has been tested.
 
 - **64-bit port.** The fork's threaded NAOMI 2 geometry engine used 32-bit only instructions for the floating point control register.
 - **Android 7 support.** Replaces the Java calls that need Android 8 or later. As a side effect, saves stay in the app's own folder, without the fork's SD card migration and cache trimming.
-- **Automatic NAOMI 2 settings.** Vulkan, 480 lines, threaded rendering, per-strip sorting and fast geometry for every NAOMI 2 game without its own settings. See `core/emulator.cpp`.
+- **Automatic NAOMI 2 settings.** Vulkan, 480 lines, threaded rendering and per-strip sorting for every NAOMI 2 game without its own settings. Fast geometry is off, see below. See `core/emulator.cpp`.
 - **Faster lighting for Virtua Striker 3.** Two dedicated vertex shaders for the light sets this game uses: three parallel lights, or six spot lights, diffuse only. The generic loop handled up to 120,000 vertices a frame and was the main GPU cost. See `computeColors` in `core/rend/vulkan/shaders.cpp` and `classify` in `core/rend/vulkan/drawer.cpp`.
+- **No more flickering shadows.** With fast geometry on, opaque and translucent polygons compute depth in two different ways. Surfaces that lie on top of each other then fight for the same pixels: in Virtua Striker 3, about 8–9% of the frames in the attract mode had large shadows popping in or out on the pitch. With it off, four test runs had none.
 - **Core placement.** `bigcore.c` keeps the two busiest threads on the Cortex-A72 cores.
 - **Texture detail.** Removes the fork's extra −1 mip bias.
 - **Cabinet buttons** in the emulator menu.
@@ -31,7 +32,8 @@ Virtua Striker 3, attract mode, same 60 seconds after launch, with a 120 mm fan 
 | | Average | Frames over 25 ms | Frames over 42 ms |
 |---|---|---|---|
 | Before the lighting change (2 runs) | 45.9 and 47.4 fps | 20.1% and 18.3% | 180 and 155 |
-| After (3 runs) | 52.3 to 53.2 fps | 11.1% to 12.2% | 21 to 23 |
+| With the lighting change, fast geometry on (3 runs) | 52.3 to 53.2 fps | 11.1% to 12.2% | 21 to 23 |
+| Same, fast geometry off: the default (1 run) | 51.2 fps | 16.2% | 14 |
 
 It is not a locked 60 fps. Heavy scenes still drop to about 45.
 
@@ -71,6 +73,8 @@ Set a value over ADB and restart the emulator. Values are lost on reboot.
 | Property | Default | Meaning |
 |---|---|---|
 | `debug.fc.fl` | 1 | Dedicated lighting shaders. 0 uses the generic loop. |
+| `debug.fc.fast` | 0 | Fast geometry. 1 is slightly faster but shadows flicker. |
+| `debug.fc.strip` | 1 | Per-strip sorting. 0 is much slower. |
 | `debug.fc.big` | 2 | Threads kept on the fast cores, 0 to 4. 3 made no measurable difference. |
 | `debug.fc.mip` | 0 | Mip bias. −1 is the fork's value. 1 is blurrier and was not faster. |
 | `debug.fc.nz` | 0 | Experimental hardware depth. Lowers GPU load slightly, no clear fps gain. |
@@ -83,7 +87,7 @@ Set a value over ADB and restart the emulator. Values are lost on reboot.
 - **Geometry thread.** `StripClipper::clip` and the vertex copies after it take about a third of it.
 - **More light sets.** Other NAOMI 2 games may fall back to the generic loop. Shapes 6 and 7 are a template.
 - **Native renderer.** The fork's Mali code generates Bifrost programs, so it can't run on Midgard GPUs such as the T860.
-- **Flickering shadows and textures** have been seen in Virtua Striker 3 and are being investigated. Per-strip sorting and fast geometry are the first settings to turn off when checking.
+- **Fast geometry without the flicker.** Its opaque path takes depth from a perspective-corrected `1/w` varying, the other path from a linear one. Making both agree would recover about 3% of the frames.
 
 ## Credits and license
 
