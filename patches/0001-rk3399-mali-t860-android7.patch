@@ -1,0 +1,958 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 51ebb78..5aaae5d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1316,7 +1316,7 @@ if(NOT LIBRETRO)
+ 		target_compile_options(swappy_static PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wno-vla-cxx-extension>)
+ 		target_compile_definitions(swappy_static PRIVATE ANDROIDGAMESDK_NO_BINARY_DEX_LINKAGE)
+ 	
+-		target_include_directories(${PROJECT_NAME} PRIVATE core/deps/gamesdk/games-frame-pacing/include)
++		target_include_directories(${PROJECT_NAME} PRIVATE core/deps/gamesdk/include)
+ 		target_link_libraries(${PROJECT_NAME} PRIVATE swappy_static)
+ 		target_compile_definitions(${PROJECT_NAME} PRIVATE SWAPPY)
+ 
+diff --git a/core/emulator.cpp b/core/emulator.cpp
+index 364c71a..02eb34d 100644
+--- a/core/emulator.cpp
++++ b/core/emulator.cpp
+@@ -905,6 +905,21 @@ void loadGameSpecificSettings()
+ 	config::ThreadedRendering.override(true);
+ #endif
+ 
++#if defined(__ANDROID__) && !defined(LIBRETRO) && !defined(FLYCAST_MALI_G52) && defined(USE_VULKAN)
++	// RK3399: use the fast NAOMI 2 path on Vulkan for every game without its own settings.
++	if (settings.platform.isNaomi2() && !config::Settings::instance().hasPerGameConfig())
++	{
++		config::RendererType.override(RenderType::Vulkan);
++		config::RenderResolution.override(480);
++		config::ThreadedRendering.override(true);
++		config::RenderToTextureBuffer.override(true);
++		config::EmulateFramebuffer.override(false);
++		config::PerStripSorting.override(true);
++		config::FastGeometry.override(true);
++		config::AutoSkipFrame.override(0);
++	}
++#endif
++
+ 	if (config::GGPOEnable || settings.raHardcoreMode)
+ 		config::Sh4Clock.override(200);
+ 	if (settings.raHardcoreMode)
+diff --git a/core/hw/pvr/elan.cpp b/core/hw/pvr/elan.cpp
+index 8b5796f..b1a8d49 100644
+--- a/core/hw/pvr/elan.cpp
++++ b/core/hw/pvr/elan.cpp
+@@ -93,6 +93,26 @@ bool ta_native_ready();
+ #include <glm/gtc/matrix_transform.hpp>
+ #include <glm/gtc/type_ptr.hpp>
+ 
++// Access the FP control register on both 32-bit and 64-bit ARM.
++static inline u32 readFpControl()
++{
++#if defined(__aarch64__)
++	u64 v; asm volatile("mrs %0, fpcr" : "=r"(v)); return u32(v);
++#elif defined(__arm__)
++	u32 v; asm volatile("vmrs %0, fpscr" : "=r"(v)); return v;
++#else
++	return 0;
++#endif
++}
++static inline void writeFpControl(u32 v)
++{
++#if defined(__aarch64__)
++	asm volatile("msr fpcr, %0" :: "r"(u64(v)) : "memory");
++#elif defined(__arm__)
++	asm volatile("vmsr fpscr, %0" :: "r"(v) : "memory");
++#endif
++}
++
+ void fillCapturedBackground(PolyParam *, Vertex *);
+ namespace elan {
+ 
+@@ -3961,7 +3981,7 @@ struct Engine {
+ 			const unsigned index = completed;
+ 			Task& t = tasks[index];
+ 			lock.unlock();
+-			asm volatile("vmsr fpscr,%0"::"r"(t.fpscr):"memory");
++			writeFpControl(t.fpscr);
+ 			if (t.screen)
+ 				publishScreen(t.screen);
+ 			else
+@@ -4017,7 +4037,7 @@ static bool finishCommand() {
+ 	auto& t = active->tasks[slot + trailing];
+ 	t.screen = nullptr;
+ 	memcpy(t.root, elanCmd, sizeof(t.root));
+-	asm volatile("vmrs %0, fpscr":"=r"(t.fpscr));
++	t.fpscr = readFpControl();
+ 	{
+ 		std::lock_guard<std::mutex> lock(active->mutex);
+ 		active->submitted = slot + ++trailing;
+@@ -4071,7 +4091,7 @@ static bool dispatch() {
+ 	auto& t = engine.tasks[slot];
+ 	t.screen = nullptr;
+ 	memcpy(t.root, elanCmd, sizeof(t.root));
+-	asm volatile("vmrs %0, fpscr":"=r"(t.fpscr));
++	t.fpscr = readFpControl();
+ 	{
+ 		std::lock_guard<std::mutex> lock(engine.mutex);
+ 		engine.submitted = ++slot;
+@@ -4113,7 +4133,7 @@ void submitScreen(TA_context *ctx)
+ 	auto& e = *lane::active;
+ 	auto& t = e.tasks[lane::slot + lane::trailing];
+ 	t.screen = ctx;
+-	asm volatile("vmrs %0, fpscr":"=r"(t.fpscr));
++	t.fpscr = readFpControl();
+ 	pending.store(ctx, std::memory_order_release);
+ 	{
+ 		std::lock_guard<std::mutex> lock(e.mutex);
+diff --git a/core/rend/rk3399.h b/core/rend/rk3399.h
+new file mode 100644
+index 0000000..8f44415
+--- /dev/null
++++ b/core/rend/rk3399.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// RK3399 / Mali-T860 tuning. Change at run time with "setprop debug.fc.<name> <value>"
++// and restart the emulator. Values are lost on reboot.
++#pragma once
++#include <cstdlib>
++#ifdef __ANDROID__
++#include <sys/system_properties.h>
++#endif
++namespace rk3399 {
++inline float prop(const char *name, float def)
++{
++#ifdef __ANDROID__
++	char v[PROP_VALUE_MAX];
++	if (__system_property_get(name, v) > 0)
++		return (float)atof(v);
++#endif
++	return def;
++}
++// Experimental, off by default: hardware depth for NAOMI 2 on Vulkan. Every screen-space vertex has w = 1,
++// so 1/z is linear across a triangle and the fixed-function interpolator gives
++// the same ordering as the per-pixel log2(). Not writing gl_FragDepth lets
++// Mali reject hidden pixels before shading them. GPU load drops a little in
++// Virtua Striker 3, but the frame rate gain is within measurement noise.
++inline bool nativeZ() { static const bool v = prop("debug.fc.nz", 0.f) != 0.f; return v; }
++inline float nativeZScale() { static const float v = prop("debug.fc.nzscale", 256.f); return v; }
++// Dedicated vertex shaders for diffuse-only NAOMI 2 light sets.
++inline bool fastLights() { static const bool v = prop("debug.fc.fl", 1.f) != 0.f; return v; }
++// Upstream uses -1, one mip level sharper, which is too heavy for the Mali-T860.
++inline float mipBias() { static const float v = prop("debug.fc.mip", 0.f); return v; }
++}
+diff --git a/core/rend/vulkan/drawer.cpp b/core/rend/vulkan/drawer.cpp
+index 333fee7..186dca8 100644
+--- a/core/rend/vulkan/drawer.cpp
++++ b/core/rend/vulkan/drawer.cpp
+@@ -20,6 +20,7 @@
+     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
+ */
+ #include "drawer.h"
++#include "rend/rk3399.h"
+ #include "hw/pvr/shared_geometry.h"
+ #include "hw/pvr/pvr_mem.h"
+ #include "rend/sorter.h"
+@@ -358,7 +359,7 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
+ 		sink.pushConstants<float>(pipelineManager->GetPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, pushConstants);
+ 	}
+ 
+-	pipelineManager->fixedShape = !rendContext->isRTT && listType==ListType_Opaque && poly.isNaomi2()
++	pipelineManager->fixedShape = !rendContext->isRTT && (listType == ListType_Opaque || rk3399::fastLights()) && poly.isNaomi2()
+         && size_t(poly.lightModel)<rendContext->lightModels.size() ? rendContext->lightModels[poly.lightModel].lights[0]._pad[0] : 0;
+     vk::Pipeline pipeline = pipelineManager->GetPipeline(listType, sortTriangles, poly, gpuPalette, dithering, grouped, zeroFogTable);
+     pipelineManager->fixedShape = 0;
+@@ -878,8 +879,31 @@ u32 Drawer::UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const F
+ 	{
+ 		uniformStride = reserveNaomi2Uniforms(packer, offsets, false);
+ #ifdef __ANDROID__
+-		auto classify = [](const auto& model) -> int
++		auto classify = [](auto& model) -> int
+ 		{
++			// Diffuse-only stadium lighting (Virtua Striker 3).
++			if (rk3399::fastLights() && (model.lightCount == 3 || model.lightCount == 6))
++			{
++				const bool parallel = model.lightCount == 3;
++				bool match = true;
++				for (int i = 0; i < model.lightCount && match; ++i)
++				{
++					const auto& v = model.lights[i];
++					match = v.diffuse[0] == 1 && v.specular[0] == 0 && v.dmode == 0 && (v.routing & ~1) == 0
++							&& (v.parallel == 1) == parallel && (parallel || v.distAttnMode != 0);
++				}
++				if (match && parallel)
++					for (int i = 0; i < 3; ++i)
++					{
++						float *d = model.lights[i].direction;
++						const float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
++						if (len > 0.f)
++							for (int j = 0; j < 3; ++j)
++								d[j] /= len;
++					}
++				if (match)
++					return parallel ? 6 : 7;
++			}
+ 			// Volume zero only. Bit i identifies light i in each mask. The
+ 			// shape IDs match computeColors, where zero selects the full loop.
+ 			const int n = model.lightCount;
+@@ -1259,7 +1283,8 @@ vk::CommandBuffer TextureDrawer::BeginRenderPass()
+ 	const std::array<vk::ClearValue, 2> clear_colors = { vk::ClearColorValue(std::array<float, 4> { 0.f, 0.f, 0.f, 1.f }), vk::ClearDepthStencilValue { 0.f, 0 } };
+ 	commandBuffer.beginRenderPass(vk::RenderPassBeginInfo(rttPipelineManager->GetRenderPass(),	*framebuffers[GetCurrentImage()],
+ 			vk::Rect2D( { 0, 0 }, { width, height }), clear_colors), vk::SubpassContents::eInline);
+-	commandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)width, (float)height, 1.0f, 0.0f));
++	const bool nativeZ = settings.platform.isNaomi2() && rk3399::nativeZ();
++	commandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)width, (float)height, nativeZ ? 0.0f : 1.0f, nativeZ ? 1.0f : 0.0f));
+ 	Rect scissor = matrices.getBaseScissor();
+ 	baseScissor = vk::Rect2D(vk::Offset2D(scissor.origin.x, scissor.origin.y), vk::Extent2D(scissor.size.x, scissor.size.y));
+ 	commandBuffer.setScissor(0, baseScissor);
+@@ -1481,7 +1506,8 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
+ 		renderPassStarted = true;
+ 	}
+ 	splitDraw=bool(splitPass);
+-    const vk::Viewport area(0.f,0.f,float(viewport.width),float(viewport.height),1.f,0.f);
++    const bool nativeZ = settings.platform.isNaomi2() && rk3399::nativeZ();
++    const vk::Viewport area(0.f,0.f,float(viewport.width),float(viewport.height),nativeZ ? 0.f : 1.f,nativeZ ? 1.f : 0.f);
+     if(splitDraw) {
+         const vk::CommandBufferInheritanceInfo inheritance(splitPass,0,*framebuffers[GetCurrentImage()]);
+         for(auto& cb:secondaries) {
+diff --git a/core/rend/vulkan/pipeline.cpp b/core/rend/vulkan/pipeline.cpp
+index ae3a49f..535a893 100644
+--- a/core/rend/vulkan/pipeline.cpp
++++ b/core/rend/vulkan/pipeline.cpp
+@@ -31,13 +31,13 @@ namespace {
+ struct CabinetPipeline {
+ 	u32 list, flags, palette, dither, tsp, tcw, pcw, isp, clip;
+ };
+-constexpr unsigned maxCabinetPipelines = 160;
++constexpr unsigned maxCabinetPipelines = 320;
+ std::string cabinetPipelinePath(const std::string& content, bool grouped)
+ {
+ 	// Bound the warmup work to previously seen states for this content.
+ 	// Never include raw file names or ROM data in the cache.
+ 	const auto key = std::hash<std::string>{}(content);
+-	const char *prefix = grouped ? "pipelines-n2-ordered-v1-"
++	const char *prefix = grouped ? "pipelines-n2-ordered-v2-"
+ 			: settings.platform.isNaomi2() ? "pipelines-n2-rtt-v1-" : "pipelines-v1-";
+ 	return hostfs::getShaderCachePath(prefix + std::to_string(key) + ".bin");
+ }
+@@ -72,7 +72,7 @@ void PipelineManager::warmCabinetPipelines(bool textureTarget)
+ 		const auto& state = states[i];
+ 		if ((state.list != ListType_Opaque && state.list != ListType_Translucent
+ 				&& state.list != ListType_Punch_Through) || state.palette > 2
+-				|| state.flags > (recordGroups ? 191u : settings.platform.isNaomi2() ? 7u : 1u) || state.dither > 1)
++				|| state.flags > (recordGroups ? 255u : settings.platform.isNaomi2() ? 7u : 1u) || state.dither > 1)
+ 			continue;
+ 		PolyParam pp{};
+ 		pp.init();
+@@ -93,7 +93,7 @@ void PipelineManager::warmCabinetPipelines(bool textureTarget)
+         if (useGroup && (!pp.isNaomi2() || state.list != ListType_Translucent))
+ 			continue;
+ 		fixedShape = state.flags >> 5;
+-        if (fixedShape && (!pp.isNaomi2() || state.list != ListType_Opaque)) { fixedShape=0; continue; }
++        if (fixedShape && !pp.isNaomi2()) { fixedShape=0; continue; }
+ 		if (!pipelines.count(hash(state.list, sorted, &pp, state.palette, state.dither, useGroup)))
+ 			CreatePipeline(state.list, sorted, pp, state.palette, state.dither, useGroup);
+ 		if (!textureTarget && pp.tsp.FogCtrl == 0)
+diff --git a/core/rend/vulkan/shaders.cpp b/core/rend/vulkan/shaders.cpp
+index 24c0c60..f9a0bcf 100644
+--- a/core/rend/vulkan/shaders.cpp
++++ b/core/rend/vulkan/shaders.cpp
+@@ -24,6 +24,27 @@
+ #include "compiler.h"
+ #include "utils.h"
+ #include "vulkan_context.h"
++#include "rend/rk3399.h"
++
++// Linear below 90% of the range. Larger values only occur on flat screen
++// overlays, where a per-vertex logarithm keeps the order without clipping.
++static const char NativeZSource[] = R"(
++#ifdef NATIVE_Z
++float nativeZ(float z)
++{
++	float d = max(z, 0.0) / float(NATIVE_Z);
++	return d < 0.9 ? d : 0.9 + 0.1 * min(log2(d / 0.9) / 32.0, 1.0);
++}
++#endif
++)";
++
++static VulkanSource& addNativeZ(VulkanSource& src)
++{
++	if (settings.platform.isNaomi2() && rk3399::nativeZ())
++		src.addConstant("NATIVE_Z", (int)rk3399::nativeZScale());
++	src.addSource(NativeZSource);
++	return src;
++}
+ 
+ static const char VertexShaderSource[] = R"(
+ layout (std140, set = 0, binding = 0) uniform VertexShaderUniforms
+@@ -58,7 +79,11 @@ void main()
+ #if DIV_POS_Z != 1
+ 	vtx_uv.xy *= vpos.z;
+ 	vpos.w = 1.0;
++#ifdef NATIVE_Z
++	vpos.z = nativeZ(vpos.z);
++#else
+ 	vpos.z = 0.0;
++#endif
+ #endif
+ 	gl_Position = vpos;
+ }
+@@ -292,7 +317,9 @@ void main()
+ #else
+ 	highp float w = 100000.0 * vtx_uv.z;
+ #endif
++#ifndef NATIVE_Z
+ 	gl_FragDepth = log2(1.0 + max(w, -0.999999)) / 34.0;
++#endif
+ 
+ #if DITHERING == 1
+ 	float ditherTable[16] = float[](
+@@ -328,7 +355,11 @@ void main()
+ #else
+ 	depth = vpos.z;
+ 	vpos.w = 1.0;
++#ifdef NATIVE_Z
++	vpos.z = nativeZ(vpos.z);
++#else
+ 	vpos.z = 0.0;
++#endif
+ #endif
+ 	gl_Position = vpos;
+ }
+@@ -350,7 +381,9 @@ void main()
+ #else
+ 	highp float w = 100000.0 * depth;
+ #endif
++#ifndef NATIVE_Z
+ 	gl_FragDepth = log2(1.0 + max(w, -0.999999)) / 34.0;
++#endif
+ 	FragColor = vec4(0.0, 0.0, 0.0, pushConstants.sp_ShaderColor);
+ }
+ )";
+@@ -508,6 +541,17 @@ void singleLight(int i, bool parallel, bool inverse, vec3 normal, vec3 position,
+ 	else
+ 		diffuse += color * factor * offset;
+ }
++vec3 spotDiffuse(int i, vec3 normal, vec3 position)
++{
++	vec3 delta = n2Lights.lights[i].position.xyz - position;
++	float len2 = dot(delta, delta);
++	float inv = inversesqrt(len2);
++	vec3 dir = delta * inv;
++	vec2 cosines = max(vec2(dot(dir, n2Lights.lights[i].direction.xyz), dot(normal, dir)), 0.0);
++	vec2 atten = clamp(vec2(n2Lights.lights[i].attnDistB * (len2 * inv) + n2Lights.lights[i].attnDistA,
++			(1.0 - cosines.x) * n2Lights.lights[i].attnAngleB + n2Lights.lights[i].attnAngleA), 0.0, 1.0);
++	return n2Lights.lights[i].color.rgb * (atten.x * atten.y * cosines.y);
++}
+ #define N2_SINGLE(I, D, R, S) singleLight(I, D, R, normal, position, reflectDir, baseCol.rgb, offsetCol.rgb, diffuse, specular, S)
+ #endif
+ 
+@@ -558,6 +602,22 @@ void computeColors(inout vec4 baseCol, inout vec4 offsetCol, in int volIdx, in v
+ 				N2_SINGLE(5, false, true, true);
+ 		}
+ 	}
++	else if (shape == 6)
++	{
++		// Three parallel lights, diffuse only. Directions are normalized on the CPU.
++		vec3 sum = n2Lights.lights[0].color.rgb * max(dot(normal, n2Lights.lights[0].direction.xyz), 0.0)
++				+ n2Lights.lights[1].color.rgb * max(dot(normal, n2Lights.lights[1].direction.xyz), 0.0)
++				+ n2Lights.lights[2].color.rgb * max(dot(normal, n2Lights.lights[2].direction.xyz), 0.0);
++		diffuse = BASE_FACTOR * sum * baseCol.rgb;
++	}
++	else if (shape == 7)
++	{
++		// Six spot lights, diffuse only.
++		vec3 sum = spotDiffuse(0, normal, position) + spotDiffuse(1, normal, position)
++				+ spotDiffuse(2, normal, position) + spotDiffuse(3, normal, position)
++				+ spotDiffuse(4, normal, position) + spotDiffuse(5, normal, position);
++		diffuse = BASE_FACTOR * sum * baseCol.rgb;
++	}
+ 	else
+ #endif
+ 	for (int i = 0; i < n2Lights.lightCount; i++)
+@@ -735,7 +795,12 @@ void wDivide(inout vec4 vpos)
+ 	float w = vpos.w;
+ 	vtx_uv.z = w;
+ 	vpos = uniformBuffer.ndcMat * vec4(vpos.xy, 1.0, w);
++#ifdef NATIVE_Z
++	// z / w is then 1 / (w * NATIVE_Z), as in the screen-space path.
++	vpos.z = 1.0 / float(NATIVE_Z);
++#else
+ 	vpos.z = w - n2Uniform.projMat[3][2];
++#endif
+ 	vpos.w = w;
+ #else
+ 	vpos = vec4(vpos.xy / vpos.w, 1.0 / vpos.w, 1.0);
+@@ -746,8 +811,12 @@ void wDivide(inout vec4 vpos)
+ #endif
+ 	vtx_uv = vec3(vtx_uv.xy * vpos.z, vpos.z);
+ 	vpos.w = 1.0;
++#ifdef NATIVE_Z
++	vpos.z = nativeZ(vpos.z);
++#else
+ 	vpos.z = 0.0;
+ #endif
++#endif
+ }
+ 
+ void main()
+@@ -806,7 +875,11 @@ void wDivide(inout vec4 vpos)
+ 	vpos = uniformBuffer.ndcMat * vpos;
+ 	depth = vpos.z;
+ 	vpos.w = 1.0;
++#ifdef NATIVE_Z
++	vpos.z = nativeZ(vpos.z);
++#else
+ 	vpos.z = 0.0;
++#endif
+ }
+ 
+ void main()
+@@ -823,6 +896,7 @@ void main()
+ vk::UniqueShaderModule ShaderManager::compileShader(const VertexShaderParams& params)
+ {
+ 	VulkanSource src;
++	addNativeZ(src);
+ 	if (!params.naomi2)
+ 	{
+ 		src.addConstant("pp_Gouraud", (int)params.gouraud)
+@@ -854,6 +928,7 @@ vk::UniqueShaderModule ShaderManager::compileShader(const VertexShaderParams& pa
+ vk::UniqueShaderModule ShaderManager::compileShader(const FragmentShaderParams& params)
+ {
+ 	VulkanSource src;
++	addNativeZ(src);
+ 	src.addConstant("cp_AlphaTest", (int)params.alphaTest)
+ 		.addConstant("pp_ClipInside", (int)params.insideClipTest)
+ 		.addConstant("pp_UseAlpha", (int)params.useAlpha)
+@@ -878,15 +953,19 @@ vk::UniqueShaderModule ShaderManager::compileShader(const FragmentShaderParams&
+ 
+ vk::UniqueShaderModule ShaderManager::compileShader(const ModVolShaderParams& params)
+ {
++	VulkanSource src;
++	addNativeZ(src);
+ 	return ShaderCompiler::Compile(vk::ShaderStageFlagBits::eVertex,
+-			VulkanSource().addConstant("DIV_POS_Z", (int)params.divPosZ)
++			src.addConstant("DIV_POS_Z", (int)params.divPosZ)
+ 				.addSource(params.naomi2 ? N2ModVolVertexShaderSource : ModVolVertexShaderSource).generate());
+ }
+ 
+ vk::UniqueShaderModule ShaderManager::compileModVolFragmentShader(bool divPosZ)
+ {
++	VulkanSource src;
++	addNativeZ(src);
+ 	return ShaderCompiler::Compile(vk::ShaderStageFlagBits::eFragment,
+-			VulkanSource().addConstant("DIV_POS_Z", (int)divPosZ)
++			src.addConstant("DIV_POS_Z", (int)divPosZ)
+ 				.addSource(ModVolFragmentShaderSource).generate());
+ }
+ 
+diff --git a/core/rend/vulkan/texture.h b/core/rend/vulkan/texture.h
+index 2731614..b99a1ea 100644
+--- a/core/rend/vulkan/texture.h
++++ b/core/rend/vulkan/texture.h
+@@ -20,6 +20,7 @@
+     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
+ */
+ #pragma once
++#include "rend/rk3399.h"
+ #include "vulkan_context.h"
+ #include "buffer.h"
+ #include "rend/TexCache.h"
+@@ -142,7 +143,7 @@ public:
+ 		const bool anisotropicFiltering = config::AnisotropicFiltering > 1 && VulkanContext::Instance()->SupportsSamplerAnisotropy()
+ 				&& filter == vk::Filter::eLinear && !punchThrough;
+ #ifndef __APPLE__
+-		const float mipLodBias = D_Adjust_LoD_Bias[tsp.MipMapD] - 1.f;
++		const float mipLodBias = D_Adjust_LoD_Bias[tsp.MipMapD] + rk3399::mipBias();
+ #else
+ 		// not supported by metal
+ 		const float mipLodBias = 0;
+diff --git a/core/ui/gui.cpp b/core/ui/gui.cpp
+index 09eb391..fd71eec 100644
+--- a/core/ui/gui.cpp
++++ b/core/ui/gui.cpp
+@@ -18,7 +18,7 @@
+     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
+  */
+ #include "gui.h"
+-#ifdef FLYCAST_MALI_G52
++#if defined(__ANDROID__) && !defined(LIBRETRO)
+ #include "cabinet_menu.h"
+ #endif
+ #include "rend/osd.h"
+@@ -350,7 +350,7 @@ static void gui_newFrame()
+ 
+ 	u32 buttons = kcode[0];
+ 	s16 stickX = joyx[0], stickY = joyy[0];
+-#ifdef FLYCAST_MALI_G52
++#if defined(__ANDROID__) && !defined(LIBRETRO)
+ 	if (gui_is_open() && cabinet::menuInput.snapshot(cabinet::menuKeys)) {
+ 		// Never combine the controller's guest bindings with menu actions.
+ 		const auto& keys = cabinet::menuKeys;
+@@ -359,8 +359,8 @@ static void gui_newFrame()
+ 		if (keys[AKEYCODE_DPAD_DOWN]) buttons &= ~DC_DPAD_DOWN;
+ 		if (keys[AKEYCODE_DPAD_LEFT]) buttons &= ~DC_DPAD_LEFT;
+ 		if (keys[AKEYCODE_DPAD_RIGHT]) buttons &= ~DC_DPAD_RIGHT;
+-		if (keys[AKEYCODE_BUTTON_A]) buttons &= ~DC_BTN_A;
+-		if (keys[AKEYCODE_BUTTON_B]) buttons &= ~DC_BTN_B;
++		if (keys[AKEYCODE_BUTTON_A] || keys[AKEYCODE_BUTTON_C]) buttons &= ~DC_BTN_A;
++		if (keys[AKEYCODE_BUTTON_B] || keys[AKEYCODE_BUTTON_X]) buttons &= ~DC_BTN_B;
+ 		if (keys[AKEYCODE_BUTTON_Y]) buttons &= ~DC_BTN_Y;
+ 		stickX = stickY = 0;
+ 	}
+@@ -1691,7 +1691,7 @@ void gui_togglePause()
+ void gui_setState(GuiState newState)
+ {
+ 	gui_state = newState;
+-#ifdef FLYCAST_MALI_G52
++#if defined(__ANDROID__) && !defined(LIBRETRO)
+ 	cabinet::menuInput.setOpen(newState != GuiState::Closed);
+ #endif
+ 	if (newState == GuiState::Closed)
+diff --git a/shell/android-studio/flycast/build.gradle.kts b/shell/android-studio/flycast/build.gradle.kts
+index ddca46d..1a7bb65 100644
+--- a/shell/android-studio/flycast/build.gradle.kts
++++ b/shell/android-studio/flycast/build.gradle.kts
+@@ -25,17 +25,27 @@ android {
+     compileSdk = 36
+ 
+     defaultConfig {
+-        applicationId = "com.flycast.emulator.cabinet"
+-        minSdk = 29
++        // Override with -PcabinetAppId=... and -PcabinetVersionCode=...
++        applicationId = (findProperty("cabinetAppId") as String?) ?: "com.flycast.emulator.rk3399"
++        minSdk = 24
+         targetSdk = 29
+-        versionCode = 9
++        versionCode = (findProperty("cabinetVersionCode") as String?)?.toInt() ?: 9
+         versionName = gitVersionName()
+         vectorDrawables.useSupportLibrary = true
++        ndk { abiFilters += "arm64-v8a" }
++        externalNativeBuild { cmake {
++            arguments += listOf("-DANDROID_STL=c++_static", "-DCMAKE_BUILD_TYPE=Release", "-DENABLE_GDB_SERVER=OFF", "-DUSE_VULKAN=ON", "-DCMAKE_C_FLAGS=-mcpu=cortex-a72", "-DCMAKE_CXX_FLAGS=-mcpu=cortex-a72")
++            targets += setOf("flycast", "bigcore")
++        } }
+ 
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+ 
++    externalNativeBuild { cmake { path = file("../../../CMakeLists.txt"); version = "3.22.1" } }
++
++    lint { checkOnly += setOf("NewApi", "InlinedApi"); abortOnError = false; checkReleaseBuilds = false; textReport = true; textOutput = file("lint.txt") }
++
+     signingConfigs {
+         getByName("debug") {
+             storeFile = file("../debug.keystore")
+@@ -44,8 +54,9 @@ android {
+ 
+     buildTypes {
+         release {
+-            isMinifyEnabled = true
+-            isShrinkResources = true
++            isMinifyEnabled = false
++            isShrinkResources = false
++            signingConfig = signingConfigs.getByName("debug")
+             proguardFiles(
+                 getDefaultProguardFile("proguard-android-optimize.txt"),
+                 "proguard-rules.pro"
+diff --git a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/BaseGLActivity.java b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/BaseGLActivity.java
+index 9d69c7b..e9b4905 100644
+--- a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/BaseGLActivity.java
++++ b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/BaseGLActivity.java
+@@ -86,7 +86,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
+         Emulator.setCurrentActivity(this);
+         new HttpClient().nativeInit();
+ 
+-        if (Environment.isExternalStorageLegacy()
++        if ((Build.VERSION.SDK_INT < 29 || Environment.isExternalStorageLegacy())
+                 && (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+                 || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED)) {
+             ActivityCompat.requestPermissions(this, new String[] {
+diff --git a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/FlycastBackupAgent.java b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/FlycastBackupAgent.java
+index ab98f3a..fa94bbf 100644
+--- a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/FlycastBackupAgent.java
++++ b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/FlycastBackupAgent.java
+@@ -72,7 +72,7 @@ public class FlycastBackupAgent extends BackupAgentHelper {
+ 
+     @Override
+     public void onBackup(ParcelFileDescriptor oldState, BackupDataOutput data, ParcelFileDescriptor newState) throws IOException {
+-        String[] files = listFiles((data.getTransportFlags() & FLAG_DEVICE_TO_DEVICE_TRANSFER) != 0);
++        String[] files = listFiles(android.os.Build.VERSION.SDK_INT >= 28 && (data.getTransportFlags() & FLAG_DEVICE_TO_DEVICE_TRANSFER) != 0);
+         Log.i(TAG, "Starting backup of " + files.length + " files");
+         addFileHelper(files);
+         super.onBackup(oldState, data, newState);
+diff --git a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/PerformanceCache.java b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/PerformanceCache.java
+deleted file mode 100644
+index ab76e04..0000000
+--- a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/PerformanceCache.java
++++ /dev/null
+@@ -1,82 +0,0 @@
+-// Copyright (C) 2026 Francesco Orabona. SPDX-License-Identifier: GPL-2.0-or-later
+-package com.flycast.emulator;
+-
+-import android.util.Log;
+-
+-import java.io.File;
+-import java.io.IOException;
+-import java.nio.file.Files;
+-import java.nio.file.LinkOption;
+-import java.nio.file.attribute.BasicFileAttributes;
+-import java.util.ArrayList;
+-import java.util.Comparator;
+-import java.util.regex.Pattern;
+-
+-/** Internal data also contains saves on cabinets without a removable card. */
+-final class PerformanceCache {
+-    private static final long LIMIT = 32L * 1024 * 1024;
+-    private static final Pattern NAME = Pattern.compile(
+-            "(?:(?:sh4-v1-[0-9]+-(?:boot|state|burst)|(?:segments|hunks)-v1-[0-9]+"
+-            + "|pipelines-(?:n2-(?:ordered|group|rtt)-)?v1-[0-9]+|.+-pipelines-v1)\\.bin"
+-            + "|vulkan_pipeline\\.cache)(?:\\.tmp)?");
+-    private static boolean checked;
+-
+-    static boolean isCache(String name) {
+-        return NAME.matcher(name).matches();
+-    }
+-
+-    private static final class Entry {
+-        final File file;
+-        final long bytes;
+-        final long lastUsed;
+-
+-        Entry(File file, BasicFileAttributes attributes) {
+-            this.file = file;
+-            // Budget entire 4 KiB blocks, including small hint files.
+-            bytes = (attributes.size() + 4095L) & ~4095L;
+-            lastUsed = attributes.lastModifiedTime().toMillis();
+-        }
+-    }
+-
+-    // Activity recreation must not race an active reader or temporary writer.
+-    static synchronized void trimOnStartup(File directory) {
+-        if (checked)
+-            return;
+-        checked = true;
+-        try {
+-            if (Files.isSymbolicLink(directory.toPath()))
+-                return;
+-            File[] files = directory.listFiles();
+-            if (files == null)
+-                return;
+-            ArrayList<Entry> entries = new ArrayList<>();
+-            long total = 0;
+-            for (File file : files) {
+-                if (!isCache(file.getName()))
+-                    continue;
+-                BasicFileAttributes attr = Files.readAttributes(file.toPath(),
+-                        BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+-                if (attr.isRegularFile()) {
+-                    Entry entry = new Entry(file, attr);
+-                    entries.add(entry);
+-                    total += entry.bytes;
+-                }
+-            }
+-            if (total <= LIMIT)
+-                return;
+-            entries.sort(Comparator.comparingLong((Entry e) -> e.lastUsed)
+-                    .thenComparing(e -> e.file.getName()));
+-            long before = total;
+-            for (Entry entry : entries) {
+-                if (entry.file.delete())
+-                    total -= entry.bytes;
+-                if (total <= LIMIT)
+-                    break;
+-            }
+-            Log.i("flycast", "Performance cache trim: " + before + " -> " + total + " bytes");
+-        } catch (IOException | SecurityException e) {
+-            // Cleanup is optional. Storage initialization must still proceed.
+-            Log.w("flycast", "Cannot trim performance caches", e);
+-        }
+-    }
+-}
+diff --git a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/SaveStorage.java b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/SaveStorage.java
+index d4915b9..d4c91db 100644
+--- a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/SaveStorage.java
++++ b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/SaveStorage.java
+@@ -1,125 +1,19 @@
+ // Copyright (C) 2026 Francesco Orabona. SPDX-License-Identifier: GPL-2.0-or-later
++// Modified 2026-12-29: reduced for Android 7, which lacks java.nio.file.
+ package com.flycast.emulator;
+ 
+ import android.content.Context;
+ import android.content.SharedPreferences;
+-import android.os.Environment;
+-import android.util.Log;
+ 
+ import java.io.File;
+ import java.io.IOException;
+-import java.nio.file.Files;
+-import java.nio.file.Path;
+-import java.util.UUID;
+-import java.util.stream.Stream;
+ 
+-/** Resolve once before native initialization, never during a frame. */
++/** Saves stay in home/data, as in upstream Flycast. */
+ final class SaveStorage {
+-    private static final String LEGACY_PATH = "removableDataDir";
+-    private static final String MARKER = "removableSaveMarker";
+-
+-    static synchronized File prepare(Context context, SharedPreferences prefs, File home) throws IOException {
+-        File local = new File(home, "data");
+-        Files.createDirectories(local.toPath()); // also holds internal performance caches
+-        PerformanceCache.trimOnStartup(local);
+-        String marker = prefs.getString(MARKER, null);
+-        String legacy = prefs.getString(LEGACY_PATH, null);
+-        File first = null;
+-        for (File app : context.getExternalFilesDirs(null)) {
+-            if (app == null || !Environment.isExternalStorageRemovable(app)
+-                    || !Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(app)))
+-                continue;
+-            if (first == null)
+-                first = app;
+-            // Android can mount the same card at a different path after a restart.
+-            File shared = sharedRoot(app, context.getPackageName());
+-            File privateRoot = new File(app, "FlycastA1Up");
+-            for (File root : new File[] {privateRoot, shared}) {
+-                if (root == null)
+-                    continue;
+-                File data = new File(root, "data");
+-                if (!data.isDirectory() || !data.canWrite())
+-                    continue;
+-                if (marker != null && new File(data, marker).isFile())
+-                    return data;
+-                if (marker == null && data.getAbsolutePath().equals(legacy))
+-                    return remember(prefs, data);
+-            }
+-        }
+-        if (marker != null || legacy != null)
+-            throw new IOException("Reinsert the writable SD card containing your FlycastA1Up saves.");
+-        if (first != null) {
+-            File root = externalRoot(first, context.getPackageName());
+-            File data = new File(root, "data");
+-            if (!data.exists()) {
+-                // Publish only a complete tree. Never overwrite an existing SD save.
+-                Path stage = Files.createTempDirectory(root.toPath(), ".import-");
+-                try {
+-                    copyTree(local.toPath(), stage);
+-                    Files.move(stage, data.toPath());
+-                } finally {
+-                    if (Files.exists(stage))
+-                        removeStage(stage);
+-                }
+-            }
+-            return remember(prefs, data);
+-        }
+-        return local;
+-    }
+-
+-    private static File remember(SharedPreferences prefs, File data) throws IOException {
+-        // Keep the random marker with the saves. Never persist a mount path or card name.
+-        String marker = ".flycast-" + UUID.randomUUID();
+-        if (!new File(data, marker).createNewFile()
+-                || !prefs.edit().remove(LEGACY_PATH).putString(MARKER, marker).commit())
+-            throw new IOException("Cannot select SD save directory " + data);
++    static File prepare(Context context, SharedPreferences prefs, File home) throws IOException {
++        File data = new File(home, "data");
++        if (!data.isDirectory() && !data.mkdirs() && !data.isDirectory())
++            throw new IOException("Cannot create " + data);
+         return data;
+     }
+-
+-    private static File sharedRoot(File app, String pkg) {
+-        String suffix = "/Android/data/" + pkg + "/files";
+-        String path = app.getAbsolutePath();
+-        return path.endsWith(suffix)
+-                ? new File(path.substring(0, path.length() - suffix.length()), "FlycastA1Up") : null;
+-    }
+-
+-    private static File externalRoot(File app, String pkg) throws IOException {
+-        File shared = sharedRoot(app, pkg);
+-        if (shared != null && (shared.isDirectory() || shared.mkdir()) && shared.canWrite())
+-            return shared;
+-        // Some Android builds forbid shared writes on secondary volumes.
+-        Log.i("flycast", "Using app-specific removable storage");
+-        File root = new File(app, "FlycastA1Up");
+-        Files.createDirectories(root.toPath());
+-        return root;
+-    }
+-
+-    private static void copyTree(Path source, Path target) throws IOException {
+-        try (Stream<Path> entries = Files.list(source)) {
+-            for (Path from : (Iterable<Path>) entries::iterator) {
+-                String name = from.getFileName().toString();
+-                if (PerformanceCache.isCache(name) && Files.isRegularFile(from))
+-                    continue;
+-                Path to = target.resolve(name);
+-                if (Files.isSymbolicLink(from))
+-                    throw new IOException("Cannot import symbolic link " + from);
+-                if (Files.isDirectory(from))
+-                    copyTree(from, Files.createDirectory(to));
+-                else
+-                    Files.copy(from, to);
+-            }
+-        }
+-    }
+-
+-    private static void removeStage(Path dir) throws IOException {
+-        try (Stream<Path> entries = Files.list(dir)) {
+-            for (Path file : (Iterable<Path>) entries::iterator) {
+-                if (Files.isDirectory(file) && !Files.isSymbolicLink(file))
+-                    removeStage(file);
+-                else
+-                    Files.delete(file);
+-            }
+-        }
+-        Files.delete(dir);
+-    }
+ }
+diff --git a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/emu/JNIdc.java b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/emu/JNIdc.java
+index 37bd872..91d7dc7 100644
+--- a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/emu/JNIdc.java
++++ b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/emu/JNIdc.java
+@@ -7,7 +7,7 @@ import com.flycast.emulator.Emulator;
+ 
+ public final class JNIdc
+ {
+-	static { System.loadLibrary("flycast"); }
++	static { System.loadLibrary("flycast"); System.loadLibrary("bigcore"); }
+ 
+ 	public static native String initEnvironment(Emulator emulator, String filesDirectory, String homeDirectory, String dataDirectory, String locale);
+ 	public static native void setExternalStorageDirectories(Object[] pathList);
+diff --git a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/emu/LocaleUtils.java b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/emu/LocaleUtils.java
+index c210e3e..daa9d10 100644
+--- a/shell/android-studio/flycast/src/main/java/com/flycast/emulator/emu/LocaleUtils.java
++++ b/shell/android-studio/flycast/src/main/java/com/flycast/emulator/emu/LocaleUtils.java
+@@ -18,17 +18,17 @@
+  */
+ package com.flycast.emulator.emu;
+ 
+-import java.time.LocalDateTime;
+-import java.time.ZoneOffset;
+-import java.time.format.DateTimeFormatter;
+-import java.time.format.FormatStyle;
++import java.text.DateFormat;
++import java.util.Date;
+ import java.util.Locale;
++import java.util.TimeZone;
+ 
+ public class LocaleUtils {
+     // called by native code
+     private static String formatShortDateTime(long t) {
+-        LocalDateTime date = LocalDateTime.ofEpochSecond(t, 0, ZoneOffset.UTC);
+-        String s = date.format(DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT));
++        DateFormat f = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT);
++        f.setTimeZone(TimeZone.getTimeZone("UTC"));
++        String s = f.format(new Date(t * 1000));
+         // 'Narrow No-Break Space' isn't defined in our imgui font. Replace with 'Thin Space'
+         s = s.replace('\u202F', '\u2009');
+         return s;
+diff --git a/shell/android-studio/flycast/src/main/jni/src/CMakeLists.txt b/shell/android-studio/flycast/src/main/jni/src/CMakeLists.txt
+index fc343b6..00eff30 100644
+--- a/shell/android-studio/flycast/src/main/jni/src/CMakeLists.txt
++++ b/shell/android-studio/flycast/src/main/jni/src/CMakeLists.txt
+@@ -11,4 +11,9 @@ target_sources(${PROJECT_NAME} PRIVATE
+ 			i18n.cpp
+ 			jni_util.h
+ 			swappygl.cpp
+-			$<$<BOOL:${USE_VULKAN}>:swappyvk.cpp>)
++			$<$<BOOL:${USE_VULKAN}>:${CMAKE_CURRENT_SOURCE_DIR}/swappyvk.cpp>)
++
++# Keeps the busiest threads on the fast cores of big.LITTLE boards.
++add_library(bigcore SHARED ${CMAKE_CURRENT_SOURCE_DIR}/bigcore.c)
++target_link_libraries(bigcore PRIVATE log)
++set_target_properties(bigcore PROPERTIES LINK_FLAGS_RELEASE -s)
+diff --git a/shell/android-studio/flycast/src/main/jni/src/bigcore.c b/shell/android-studio/flycast/src/main/jni/src/bigcore.c
+new file mode 100644
+index 0000000..5e5d268
+--- /dev/null
++++ b/shell/android-studio/flycast/src/main/jni/src/bigcore.c
+@@ -0,0 +1,89 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Keeps the busiest threads of this process on the fast cores of a big.LITTLE CPU
++// (Cortex-A72 on RK3399). Loaded with System.loadLibrary("bigcore"). No root needed.
++#define _GNU_SOURCE
++#include <android/log.h>
++#include <dirent.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <sched.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/syscall.h>
++#include <sys/system_properties.h>
++#include <time.h>
++#include <unistd.h>
++#define LOG(...) __android_log_print(ANDROID_LOG_INFO, "bigcore", __VA_ARGS__)
++#define MAXT 256
++#define DEF_BIG 2
++#define TICKS_MIN 6   // over 500 ms at 100 ticks/s: at least 12% of one core
++typedef struct { int tid; unsigned long t; int hot, seen, big; } Th;
++static Th th[MAXT];
++static cpu_set_t big, all;
++
++static long maxfreq(int c) {
++    char p[96], b[32] = {0};
++    snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
++    int f = open(p, O_RDONLY | O_CLOEXEC); if (f < 0) return 0;
++    long r = read(f, b, sizeof b - 1); close(f);
++    return r > 0 ? atol(b) : 0;
++}
++static unsigned long ticks(int tid) {
++    char p[64], b[512];
++    snprintf(p, sizeof p, "/proc/self/task/%d/stat", tid);
++    int f = open(p, O_RDONLY | O_CLOEXEC); if (f < 0) return 0;
++    long r = read(f, b, sizeof b - 1); close(f); if (r <= 0) return 0;
++    b[r] = 0; char *q = strrchr(b, ')'); if (!q) return 0;
++    unsigned long u = 0, s = 0;
++    sscanf(q + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &u, &s);
++    return u + s;
++}
++static void *run(void *unused) {
++    int self = (int)syscall(__NR_gettid);
++    for (;;) {
++        int d[MAXT] = {0};
++        for (int i = 0; i < MAXT; i++) th[i].seen = 0;
++        DIR *dir = opendir("/proc/self/task"); struct dirent *e;
++        while (dir && (e = readdir(dir))) {
++            int tid = atoi(e->d_name); if (tid <= 0 || tid == self) continue;
++            int k = -1, fr = -1;
++            for (int i = 0; i < MAXT; i++) { if (th[i].tid == tid) { k = i; break; } if (!th[i].tid && fr < 0) fr = i; }
++            unsigned long t = ticks(tid);
++            if (k < 0) { if (fr < 0) continue; k = fr; memset(&th[k], 0, sizeof(Th)); th[k].tid = tid; th[k].t = t; }
++            d[k] = (int)(t - th[k].t); th[k].t = t; th[k].seen = 1;
++        }
++        if (dir) closedir(dir);
++        for (int i = 0; i < MAXT; i++) if (th[i].tid && !th[i].seen) memset(&th[i], 0, sizeof(Th));
++        for (int i = 0; i < MAXT; i++) if (th[i].tid) th[i].hot = (th[i].hot + d[i]) / 2; // moving average
++        char v[PROP_VALUE_MAX] = {0}; // threads to pin, 0 to 4
++        int top_n = __system_property_get("debug.fc.big", v) > 0 ? atoi(v) : DEF_BIG;
++        char pick[MAXT] = {0};
++        for (int n = 0; n < top_n && n < 4; n++) {
++            int m = -1;
++            for (int i = 0; i < MAXT; i++)
++                if (th[i].tid && !pick[i] && th[i].hot >= TICKS_MIN && (m < 0 || th[i].hot > th[m].hot)) m = i;
++            if (m < 0) break;
++            pick[m] = 1;
++        }
++        for (int i = 0; i < MAXT; i++) if (th[i].tid) {
++            int want = pick[i];
++            // new threads inherit their parent's mask, so reset it for them too
++            if (want) { if (!sched_setaffinity(th[i].tid, sizeof big, &big) && !th[i].big) LOG("tid %d on fast cores (load %d)", th[i].tid, th[i].hot); }
++            else if (th[i].big != 0 || d[i]) sched_setaffinity(th[i].tid, sizeof all, &all);
++            th[i].big = want;
++        }
++        struct timespec ts = {0, 500000000}; nanosleep(&ts, NULL);
++    }
++    return unused;
++}
++__attribute__((constructor)) static void init(void) {
++    int n = (int)sysconf(_SC_NPROCESSORS_CONF); long f[CPU_SETSIZE], top = 0;
++    if (n > 16) n = 16;
++    CPU_ZERO(&big); CPU_ZERO(&all);
++    for (int i = 0; i < n; i++) { f[i] = maxfreq(i); if (f[i] > top) top = f[i]; CPU_SET(i, &all); }
++    int nb = 0; for (int i = 0; i < n; i++) if (top && f[i] == top) { CPU_SET(i, &big); nb++; }
++    if (!top) { CPU_SET(4, &big); CPU_SET(5, &big); nb = 2; }
++    if (nb == 0 || nb == n) return;
++    pthread_t t; if (!pthread_create(&t, NULL, run, NULL)) { pthread_detach(t); LOG("active: %d fast cores of %d", nb, n); }
++}
