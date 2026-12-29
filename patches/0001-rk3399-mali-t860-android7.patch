@@ -12,10 +12,18 @@ index 51ebb78..5aaae5d 100644
  		target_compile_definitions(${PROJECT_NAME} PRIVATE SWAPPY)
  
 diff --git a/core/emulator.cpp b/core/emulator.cpp
-index 364c71a..02eb34d 100644
+index 364c71a..40805e8 100644
 --- a/core/emulator.cpp
 +++ b/core/emulator.cpp
-@@ -905,6 +905,21 @@ void loadGameSpecificSettings()
+@@ -26,6 +26,7 @@
+     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
+  */
+ #include "emulator.h"
++#include "rend/rk3399.h"
+ #include "types.h"
+ #include "stdclass.h"
+ #include "cfg/option.h"
+@@ -905,6 +906,23 @@ void loadGameSpecificSettings()
  	config::ThreadedRendering.override(true);
  #endif
  
@@ -28,8 +36,10 @@ index 364c71a..02eb34d 100644
 +		config::ThreadedRendering.override(true);
 +		config::RenderToTextureBuffer.override(true);
 +		config::EmulateFramebuffer.override(false);
-+		config::PerStripSorting.override(true);
-+		config::FastGeometry.override(true);
++		config::PerStripSorting.override(rk3399::prop("debug.fc.strip", 1.f) != 0.f);
++		// Off by default: its opaque polygons compute depth differently from the
++		// translucent ones, so shadows lying on the pitch flicker in Virtua Striker 3.
++		config::FastGeometry.override(rk3399::prop("debug.fc.fast", 0.f) != 0.f);
 +		config::AutoSkipFrame.override(0);
 +	}
 +#endif
