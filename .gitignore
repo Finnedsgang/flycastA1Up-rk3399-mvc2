@@ -1,0 +1,8 @@
+work/
+*.apk
+*.zip
+*.bin
+*.chd
+*.gdi
+*.cue
+local.properties
